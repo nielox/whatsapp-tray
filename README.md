@@ -9,7 +9,15 @@ A lightweight, native Linux WhatsApp client written in Rust that lives in your s
 - PipeWire & GStreamer (`pw-play`, `pw-record`, `gst-play-1.0`, `gst-launch-1.0` with `opusenc`/`oggmux`) for voice notes & audio
 - `zenity` for file dialogs
 
-## Build & Run
+## Install (Debian / Ubuntu)
+
+Download `whatsapp-tray_0.1.0_amd64.deb` from [Releases](https://github.com/nielox/whatsapp-tray/releases/latest) and run:
+
+```bash
+sudo apt install ./whatsapp-tray_0.1.0_amd64.deb
+```
+
+## Build from Source
 
 ```bash
 cargo build --release
