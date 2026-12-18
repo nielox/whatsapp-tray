@@ -11,10 +11,10 @@ A lightweight, native Linux WhatsApp client written in Rust that lives in your s
 
 ## Install (Debian / Ubuntu)
 
-Download `whatsapp-tray_0.1.0_amd64.deb` from [Releases](https://github.com/nielox/whatsapp-tray/releases/latest) and run:
+Download `whatsapp-tray_0.2.0_amd64.deb` from [Releases](https://github.com/nielox/whatsapp-tray/releases/latest) and run:
 
 ```bash
-sudo apt install ./whatsapp-tray_0.1.0_amd64.deb
+sudo apt install ./whatsapp-tray_0.2.0_amd64.deb
 ```
 
 ## Build from Source

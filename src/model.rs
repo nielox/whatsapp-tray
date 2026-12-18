@@ -232,6 +232,27 @@ impl Chat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallUiPhase {
+    OutgoingRinging,
+    IncomingRinging,
+    Connecting,
+    InCall,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveCallInfo {
+    pub call_id: String,
+    pub peer_jid: String,
+    pub peer_name: String,
+    pub phase: CallUiPhase,
+    pub started_at: Instant,
+    pub connected_at: Option<Instant>,
+    pub muted: bool,
+    pub status_note: Option<String>,
+    pub audio_ctrl: Option<crate::voip_audio::CallAudioControl>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatFilter {
     All,
     Unread,
@@ -252,12 +273,24 @@ pub struct AppState {
     pub own_avatar_path: Option<String>,
     #[serde(default)]
     pub recent_stickers: Vec<String>,
+    #[serde(default)]
+    pub favorite_stickers: Vec<String>,
+    #[serde(default)]
+    pub own_phone: Option<String>,
+    #[serde(default)]
+    pub own_lid: Option<String>,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
     #[serde(skip)]
     pub window_visible: bool,
     #[serde(skip)]
     pub active_chat: Option<String>,
+    #[serde(skip)]
+    pub active_call: Option<ActiveCallInfo>,
+    #[serde(skip)]
+    pub sync_status: Option<String>,
+    #[serde(skip)]
+    pub avatar_version: u64,
     #[serde(skip)]
     pub revision: u64,
     #[serde(skip)]
@@ -278,9 +311,15 @@ impl Default for AppState {
             avatars: HashMap::new(),
             own_avatar_path: None,
             recent_stickers: Vec::new(),
+            favorite_stickers: Vec::new(),
+            own_phone: None,
+            own_lid: None,
             notifications_enabled: true,
             window_visible: true,
             active_chat: None,
+            active_call: None,
+            sync_status: None,
+            avatar_version: 0,
             revision: 0,
             last_error_banner: None,
         }
@@ -302,15 +341,26 @@ impl AppState {
                 state
                     .recent_stickers
                     .retain(|p| std::path::Path::new(p).exists());
+                state
+                    .favorite_stickers
+                    .retain(|p| std::path::Path::new(p).exists());
                 if let Some(p) = &state.own_avatar_path {
                     if !std::path::Path::new(p).exists() {
                         state.own_avatar_path = None;
                     }
                 }
+                // Merge any cached .webp stickers on disk so every received sticker appears
+                for disk_stk in crate::media_store::scan_cached_stickers(80) {
+                    if !state.recent_stickers.contains(&disk_stk) {
+                        state.recent_stickers.push(disk_stk);
+                    }
+                }
                 return state;
             }
         }
-        Self::default()
+        let mut s = Self::default();
+        s.recent_stickers = crate::media_store::scan_cached_stickers(80);
+        s
     }
 
     pub fn save_cache(&self) {
@@ -366,6 +416,7 @@ impl AppState {
         if let Some((user, _)) = canon.split_once('@') {
             self.avatars.insert(user.to_string(), path);
         }
+        self.avatar_version = self.avatar_version.wrapping_add(1);
         self.bump();
     }
 
@@ -396,10 +447,176 @@ impl AppState {
     pub fn record_recent_sticker(&mut self, path: String) {
         self.recent_stickers.retain(|p| p != &path);
         self.recent_stickers.insert(0, path);
-        if self.recent_stickers.len() > 40 {
-            self.recent_stickers.truncate(40);
+        if self.recent_stickers.len() > 80 {
+            self.recent_stickers.truncate(80);
         }
         self.bump();
+    }
+
+    pub fn add_favorite_sticker(&mut self, path: String) {
+        if !self.favorite_stickers.contains(&path) {
+            self.favorite_stickers.insert(0, path);
+            self.bump();
+        }
+    }
+
+    pub fn toggle_favorite_sticker(&mut self, path: &str) -> bool {
+        if let Some(pos) = self.favorite_stickers.iter().position(|p| p == path) {
+            self.favorite_stickers.remove(pos);
+            self.bump();
+            false
+        } else {
+            self.favorite_stickers.insert(0, path.to_string());
+            self.bump();
+            true
+        }
+    }
+
+    pub fn is_favorite_sticker(&self, path: &str) -> bool {
+        self.favorite_stickers.iter().any(|p| p == path)
+    }
+
+    /// Resolves raw WhatsApp `@188704102576194` (LID or phone) mentions into `@DisplayName`.
+    pub fn resolve_mentions(&self, text: &str) -> String {
+        if !text.contains('@') {
+            return text.to_string();
+        }
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len() + 16);
+        let mut i = 0;
+
+        while i < bytes.len() {
+            if bytes[i] == b'@' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let digit_len = end - start;
+                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+
+                if prev_ok && next_ok && (6..=20).contains(&digit_len) {
+                    let digits = &text[start..end];
+                    if let Some(name) = self.resolve_mention_digits(digits) {
+                        out.push('@');
+                        out.push_str(&name);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            // Copy one UTF-8 character safely
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn resolve_mention_digits(&self, digits: &str) -> Option<String> {
+        // Check if this is the logged-in user
+        if self.own_phone.as_deref() == Some(digits) || self.own_lid.as_deref() == Some(digits) {
+            if let ConnectionState::Connected { push_name, .. } = &self.connection {
+                if !push_name.is_empty() {
+                    return Some(push_name.clone());
+                }
+            }
+            return Some("You".into());
+        }
+
+        // Direct contact match by user digits, @lid, or @s.whatsapp.net
+        if let Some(name) = self.contacts.get(digits).filter(|n| !n.is_empty()) {
+            return Some(name.clone());
+        }
+        let lid_jid = format!("{digits}@lid");
+        if let Some(name) = self.contacts.get(&lid_jid).filter(|n| !n.is_empty()) {
+            return Some(name.clone());
+        }
+        let pn_jid = format!("{digits}@s.whatsapp.net");
+        if let Some(name) = self.contacts.get(&pn_jid).filter(|n| !n.is_empty()) {
+            return Some(name.clone());
+        }
+
+        // LID -> PN lookup
+        if let Some(pn) = self.lid_to_pn.get(digits) {
+            if self.own_phone.as_deref() == Some(pn.as_str()) {
+                return Some("You".into());
+            }
+            if let Some(name) = self.contacts.get(pn).filter(|n| !n.is_empty()) {
+                return Some(name.clone());
+            }
+            let mapped_jid = format!("{pn}@s.whatsapp.net");
+            if let Some(name) = self.contacts.get(&mapped_jid).filter(|n| !n.is_empty()) {
+                return Some(name.clone());
+            }
+            if let Some(chat) = self.chats.get(&mapped_jid) {
+                if !chat.name.is_empty() && !looks_like_raw_jid_or_phone(&chat.name) {
+                    return Some(chat.name.clone());
+                }
+            }
+        }
+
+        // Fallback: check DM chat names directly
+        for candidate in [&lid_jid, &pn_jid] {
+            if let Some(chat) = self.chats.get(candidate) {
+                if !chat.name.is_empty() && !looks_like_raw_jid_or_phone(&chat.name) {
+                    return Some(chat.name.clone());
+                }
+            }
+        }
+
+        // Fallback: check sender names recorded across group messages
+        for chat in self.chats.values() {
+            for msg in chat.messages.iter().rev() {
+                let user = msg.sender_jid.split('@').next().unwrap_or("");
+                if user == digits
+                    && !msg.sender_name.is_empty()
+                    && !looks_like_raw_jid_or_phone(&msg.sender_name)
+                {
+                    return Some(msg.sender_name.clone());
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Returns `(jid, display_name)` candidates for `@` autocomplete in a group chat.
+    pub fn group_mention_candidates(&self, chat_jid: &str, query: &str) -> Vec<(String, String)> {
+        let Some(chat) = self.chats.get(chat_jid) else {
+            return Vec::new();
+        };
+        if !chat.is_group {
+            return Vec::new();
+        }
+        let needle = query.trim().to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+
+        for msg in chat.messages.iter().rev() {
+            if msg.from_me || msg.sender_jid.is_empty() || msg.sender_jid == "me" {
+                continue;
+            }
+            let canon = Self::canonical_jid(&msg.sender_jid);
+            if !seen.insert(canon.clone()) {
+                continue;
+            }
+            let name = if !msg.sender_name.is_empty()
+                && !looks_like_raw_jid_or_phone(&msg.sender_name)
+            {
+                msg.sender_name.clone()
+            } else {
+                self.resolve_name(&canon)
+            };
+            if needle.is_empty() || name.to_lowercase().contains(&needle) {
+                out.push((canon, name));
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn set_contact_name(&mut self, jid: &str, name: &str) {
@@ -797,6 +1014,7 @@ pub enum BackendCommand {
     SendMessage {
         chat_jid: String,
         text: String,
+        mentions: Vec<(String, String)>,
     },
     SendVoiceNote {
         chat_jid: String,
@@ -825,6 +1043,13 @@ pub enum BackendCommand {
         chat_jid: String,
         force_retry: bool,
     },
+    StartVoiceCall {
+        peer_jid: String,
+    },
+    AcceptIncomingCall,
+    DeclineIncomingCall,
+    HangupCall,
+    ToggleCallMute,
     RequestPairCode {
         phone_number: String,
     },
@@ -911,5 +1136,26 @@ mod tests {
             state.sorted_chat_jids("new", ChatFilter::All),
             vec!["2@s.whatsapp.net"]
         );
+    }
+
+    #[test]
+    fn resolve_mentions_and_favorite_stickers() {
+        let mut state = AppState::default();
+        state.own_lid = Some("111222333444".into());
+        state.set_contact_name("188704102576194@lid", "Max");
+        state
+            .lid_to_pn
+            .insert("999888777666".into(), "31612345678".into());
+        state.set_contact_name("31612345678@s.whatsapp.net", "Lisa");
+
+        assert_eq!(
+            state.resolve_mentions("yo @188704102576194 and @999888777666 check @111222333444"),
+            "yo @Max and @Lisa check @You"
+        );
+
+        assert!(state.toggle_favorite_sticker("/tmp/a.webp"));
+        assert!(state.is_favorite_sticker("/tmp/a.webp"));
+        assert!(!state.toggle_favorite_sticker("/tmp/a.webp"));
+        assert!(!state.is_favorite_sticker("/tmp/a.webp"));
     }
 }

@@ -5,7 +5,8 @@ edition = "2024"
 description = "Native Rust WhatsApp client living in the Linux system tray with an expandable big-menu UI"
 
 [dependencies]
-whatsapp-rust = "0.9"
+whatsapp-rust = { version = "0.9", features = ["voip-mlow", "voip-relay-native"] }
+async-channel = "2"
 tokio = { version = "1", features = ["full"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "system_fonts", "glow", "wayland", "x11", "clipboard", "links"] }
 winit = { version = "0.30", default-features = false, features = ["x11"] }

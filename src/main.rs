@@ -4,6 +4,7 @@ mod media_store;
 mod model;
 mod tray;
 mod ui;
+mod voip_audio;
 mod whatsapp;
 
 use std::sync::{Arc, Mutex};
@@ -118,6 +119,7 @@ fn main() -> eframe::Result<()> {
     let gui_state = Arc::clone(&state);
     let gui_cmd_tx = cmd_tx.clone();
     let gui_update_tray = Arc::clone(&update_tray);
+    let gui_wake_ui = Arc::clone(&wake_ui);
     let ctx_slot_for_gui = Arc::clone(&egui_ctx_slot);
 
     let result = eframe::run_native(
@@ -131,6 +133,7 @@ fn main() -> eframe::Result<()> {
                 gui_cmd_tx,
                 tray_rx,
                 gui_update_tray,
+                gui_wake_ui,
                 start_hidden,
                 use_x11,
             )))

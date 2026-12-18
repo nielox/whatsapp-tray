@@ -3,14 +3,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
 use tracing::{debug, error, info, warn};
 use whatsapp_rust::download::{DownloadLimits, DownloadParams};
 use whatsapp_rust::media::{self, AudioOptions, ImageOptions};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::voip::{CallEvent, CallHandle};
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::net::HttpRequest;
+use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
 use whatsapp_rust::wacore::types::message::MessageSource;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::wacore_binary::JidExt;
@@ -21,9 +23,11 @@ use whatsapp_rust::{
 use crate::audio;
 use crate::media_store;
 use crate::model::{
-    AppState, BackendCommand, ChatMessage, ConnectionState, MediaDownloadMeta, MessageMedia,
-    MessageStatus, PairingState, SharedState, db_path, looks_like_legacy_media_placeholder,
+    ActiveCallInfo, AppState, BackendCommand, CallUiPhase, ChatFilter, ChatMessage,
+    ConnectionState, MediaDownloadMeta, MessageMedia, MessageStatus, PairingState, SharedState,
+    db_path, looks_like_legacy_media_placeholder,
 };
+use crate::voip_audio::{CallAudioControl, PipeWireAudioSink, PipeWireAudioSource};
 
 pub type WakeUiFn = Arc<dyn Fn() + Send + Sync + 'static>;
 pub type UpdateTrayFn = Arc<dyn Fn() + Send + Sync + 'static>;
@@ -36,6 +40,7 @@ struct MediaCoordinators {
     pdo_attempted: Arc<Mutex<HashSet<String>>>,
     avatar_sem: Arc<Semaphore>,
     download_sem: Arc<Semaphore>,
+    save_notify: Arc<Notify>,
 }
 
 impl MediaCoordinators {
@@ -43,8 +48,36 @@ impl MediaCoordinators {
         Self {
             avatar_attempted: Arc::new(Mutex::new(HashSet::new())),
             pdo_attempted: Arc::new(Mutex::new(HashSet::new())),
-            avatar_sem: Arc::new(Semaphore::new(4)),
-            download_sem: Arc::new(Semaphore::new(4)),
+            avatar_sem: Arc::new(Semaphore::new(6)),
+            download_sem: Arc::new(Semaphore::new(6)),
+            save_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn request_save(&self) {
+        self.save_notify.notify_one();
+    }
+}
+
+#[derive(Clone)]
+struct CallManager {
+    active_handle: Arc<AsyncMutex<Option<Arc<CallHandle>>>>,
+    active_audio: Arc<Mutex<Option<CallAudioControl>>>,
+    pending_incoming: Arc<Mutex<Option<IncomingCall>>>,
+}
+
+impl CallManager {
+    fn new() -> Self {
+        Self {
+            active_handle: Arc::new(AsyncMutex::new(None)),
+            active_audio: Arc::new(Mutex::new(None)),
+            pending_incoming: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn stop_audio(&self) {
+        if let Some(ctrl) = self.active_audio.lock().unwrap().take() {
+            ctrl.stop_all();
         }
     }
 }
@@ -66,6 +99,11 @@ enum PendingDownload {
         msg_id: String,
         mimetype: String,
         proto: wa::message::ImageMessage,
+    },
+    PhoneSticker {
+        slug: String,
+        meta: MediaDownloadMeta,
+        is_favorite: bool,
     },
 }
 
@@ -89,6 +127,21 @@ async fn run_supervisor(
 ) {
     let mut should_exit = false;
     let coords = MediaCoordinators::new();
+    let calls = CallManager::new();
+
+    // Debounced cache saver: coalesces bursts of downloads/messages into 1 write every 1.5s
+    {
+        let save_state = Arc::clone(&state);
+        let notify = Arc::clone(&coords.save_notify);
+        tokio::spawn(async move {
+            loop {
+                notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let snapshot = save_state.lock().unwrap().clone();
+                let _ = tokio::task::spawn_blocking(move || snapshot.save_cache()).await;
+            }
+        });
+    }
 
     while !should_exit {
         {
@@ -125,6 +178,7 @@ async fn run_supervisor(
         let ev_wake = Arc::clone(&wake_ui);
         let ev_tray = Arc::clone(&update_tray);
         let ev_coords = coords.clone();
+        let ev_calls = calls.clone();
 
         let bot = match Bot::builder()
             .with_backend(store)
@@ -133,8 +187,9 @@ async fn run_supervisor(
                 let wake = Arc::clone(&ev_wake);
                 let tray = Arc::clone(&ev_tray);
                 let co = ev_coords.clone();
+                let cm = ev_calls.clone();
                 async move {
-                    handle_event(event, client, st, wake, tray, co).await;
+                    handle_event(event, client, st, wake, tray, co, cm).await;
                 }
             })
             .build()
@@ -165,16 +220,19 @@ async fn run_supervisor(
                     match cmd {
                         None | Some(BackendCommand::Shutdown) => {
                             info!("Shutting down WhatsApp backend");
+                            hangup_current_call(&client, &calls, &state, &wake_ui).await;
                             let _ = handle.shutdown().await;
                             should_exit = true;
                             break;
                         }
                         Some(BackendCommand::LogoutAndReset) => {
                             info!("Logging out and resetting WhatsApp session");
+                            hangup_current_call(&client, &calls, &state, &wake_ui).await;
                             {
                                 let mut guard = state.lock().unwrap();
                                 guard.connection = ConnectionState::Starting;
                                 guard.last_error_banner = None;
+                                guard.sync_status = None;
                                 guard.bump();
                             }
                             (wake_ui)();
@@ -189,6 +247,7 @@ async fn run_supervisor(
                             let _ = handle.shutdown().await;
                             wipe_sqlite_files();
                             coords.avatar_attempted.lock().unwrap().clear();
+                            coords.pdo_attempted.lock().unwrap().clear();
                             {
                                 let mut guard = state.lock().unwrap();
                                 guard.clear_all_data();
@@ -217,13 +276,14 @@ async fn run_supervisor(
                             (update_tray)();
                             client.reconnect_immediately().await;
                         }
-                        Some(BackendCommand::SendMessage { chat_jid, text }) => {
+                        Some(BackendCommand::SendMessage { chat_jid, text, mentions }) => {
                             let c = Arc::clone(&client);
                             let st = Arc::clone(&state);
+                            let co = coords.clone();
                             let wake = Arc::clone(&wake_ui);
                             let tray = Arc::clone(&update_tray);
                             tokio::spawn(async move {
-                                send_text_message(c, st, chat_jid, text, wake, tray).await;
+                                send_text_message(c, st, co, chat_jid, text, mentions, wake, tray).await;
                             });
                         }
                         Some(BackendCommand::SendVoiceNote {
@@ -235,12 +295,14 @@ async fn run_supervisor(
                         }) => {
                             let c = Arc::clone(&client);
                             let st = Arc::clone(&state);
+                            let co = coords.clone();
                             let wake = Arc::clone(&wake_ui);
                             let tray = Arc::clone(&update_tray);
                             tokio::spawn(async move {
                                 send_voice_note(
                                     c,
                                     st,
+                                    co,
                                     chat_jid,
                                     ogg_path,
                                     ogg_bytes,
@@ -256,28 +318,31 @@ async fn run_supervisor(
                         Some(BackendCommand::SendAudioFile { chat_jid, file_path }) => {
                             let c = Arc::clone(&client);
                             let st = Arc::clone(&state);
+                            let co = coords.clone();
                             let wake = Arc::clone(&wake_ui);
                             let tray = Arc::clone(&update_tray);
                             tokio::spawn(async move {
-                                send_audio_file(c, st, chat_jid, file_path, wake, tray).await;
+                                send_audio_file(c, st, co, chat_jid, file_path, wake, tray).await;
                             });
                         }
                         Some(BackendCommand::SendSticker { chat_jid, file_path }) => {
                             let c = Arc::clone(&client);
                             let st = Arc::clone(&state);
+                            let co = coords.clone();
                             let wake = Arc::clone(&wake_ui);
                             let tray = Arc::clone(&update_tray);
                             tokio::spawn(async move {
-                                send_sticker(c, st, chat_jid, file_path, wake, tray).await;
+                                send_sticker(c, st, co, chat_jid, file_path, wake, tray).await;
                             });
                         }
                         Some(BackendCommand::SendImageFile { chat_jid, file_path }) => {
                             let c = Arc::clone(&client);
                             let st = Arc::clone(&state);
+                            let co = coords.clone();
                             let wake = Arc::clone(&wake_ui);
                             let tray = Arc::clone(&update_tray);
                             tokio::spawn(async move {
-                                send_image_file(c, st, chat_jid, file_path, wake, tray).await;
+                                send_image_file(c, st, co, chat_jid, file_path, wake, tray).await;
                             });
                         }
                         Some(BackendCommand::FetchProfilePicture { jid, force }) => {
@@ -297,7 +362,51 @@ async fn run_supervisor(
                             let co = coords.clone();
                             let wake = Arc::clone(&wake_ui);
                             tokio::spawn(async move {
-                                ensure_chat_media(c, st, chat_jid, force_retry, co, wake).await;
+                                ensure_chat_media(c, st, chat_jid, force_retry, 30, co, wake).await;
+                            });
+                        }
+                        Some(BackendCommand::StartVoiceCall { peer_jid }) => {
+                            let c = Arc::clone(&client);
+                            let st = Arc::clone(&state);
+                            let cm = calls.clone();
+                            let wake = Arc::clone(&wake_ui);
+                            tokio::spawn(async move {
+                                start_outgoing_call(c, st, cm, peer_jid, wake).await;
+                            });
+                        }
+                        Some(BackendCommand::AcceptIncomingCall) => {
+                            let c = Arc::clone(&client);
+                            let st = Arc::clone(&state);
+                            let cm = calls.clone();
+                            let wake = Arc::clone(&wake_ui);
+                            tokio::spawn(async move {
+                                accept_incoming_call(c, st, cm, wake).await;
+                            });
+                        }
+                        Some(BackendCommand::DeclineIncomingCall) => {
+                            let c = Arc::clone(&client);
+                            let st = Arc::clone(&state);
+                            let cm = calls.clone();
+                            let wake = Arc::clone(&wake_ui);
+                            tokio::spawn(async move {
+                                decline_incoming_call(c, st, cm, wake).await;
+                            });
+                        }
+                        Some(BackendCommand::HangupCall) => {
+                            let c = Arc::clone(&client);
+                            let st = Arc::clone(&state);
+                            let cm = calls.clone();
+                            let wake = Arc::clone(&wake_ui);
+                            tokio::spawn(async move {
+                                hangup_current_call(&c, &cm, &st, &wake).await;
+                            });
+                        }
+                        Some(BackendCommand::ToggleCallMute) => {
+                            let st = Arc::clone(&state);
+                            let cm = calls.clone();
+                            let wake = Arc::clone(&wake_ui);
+                            tokio::spawn(async move {
+                                toggle_call_mute(st, cm, wake).await;
                             });
                         }
                         Some(BackendCommand::RequestPairCode { phone_number }) => {
@@ -336,6 +445,7 @@ async fn run_supervisor(
                 }
                 reason = &mut handle => {
                     info!("WhatsApp bot task exited: {reason:?}");
+                    calls.stop_audio();
                     let logged_out = {
                         let guard = state.lock().unwrap();
                         matches!(guard.connection, ConnectionState::LoggedOut { .. })
@@ -345,6 +455,7 @@ async fn run_supervisor(
                         guard.connection = ConnectionState::Reconnecting {
                             reason: format!("Session ended ({reason:?}), restarting..."),
                         };
+                        guard.active_call = None;
                         guard.bump();
                     }
                     (wake_ui)();
@@ -373,6 +484,7 @@ async fn run_supervisor(
                         BackendCommand::LogoutAndReset | BackendCommand::Reconnect => {
                             wipe_sqlite_files();
                             coords.avatar_attempted.lock().unwrap().clear();
+                            coords.pdo_attempted.lock().unwrap().clear();
                             {
                                 let mut guard = state.lock().unwrap();
                                 guard.clear_all_data();
@@ -398,6 +510,390 @@ fn wipe_sqlite_files() {
     let _ = std::fs::remove_file(&db);
     let _ = std::fs::remove_file(format!("{}-wal", db.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+}
+
+// ── VoIP Calling ────────────────────────────────────────────────────────────
+
+async fn start_outgoing_call(
+    client: Arc<Client>,
+    state: SharedState,
+    calls: CallManager,
+    peer_jid_str: String,
+    wake_ui: WakeUiFn,
+) {
+    if !client.is_logged_in() {
+        return;
+    }
+    let Some(peer_jid) = parse_target_jid(&peer_jid_str) else {
+        return;
+    };
+    if peer_jid.is_group() {
+        let mut guard = state.lock().unwrap();
+        guard.last_error_banner = Some("Direct calling is currently supported for 1:1 chats.".into());
+        guard.bump();
+        (wake_ui)();
+        return;
+    }
+
+    // End any existing call first
+    hangup_current_call(&client, &calls, &state, &wake_ui).await;
+
+    let peer_name = {
+        let guard = state.lock().unwrap();
+        let canon = AppState::canonical_jid(&peer_jid_str);
+        guard
+            .chats
+            .get(&canon)
+            .map(|c| c.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| guard.resolve_name(&canon))
+    };
+
+    let ctrl = CallAudioControl::new();
+    let source = PipeWireAudioSource::spawn(ctrl.clone());
+    let sink = PipeWireAudioSink::spawn(ctrl.clone());
+    *calls.active_audio.lock().unwrap() = Some(ctrl.clone());
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard.last_error_banner = None;
+        guard.active_call = Some(ActiveCallInfo {
+            call_id: String::new(),
+            peer_jid: AppState::canonical_jid(&peer_jid_str),
+            peer_name: peer_name.clone(),
+            phase: CallUiPhase::OutgoingRinging,
+            started_at: Instant::now(),
+            connected_at: None,
+            muted: false,
+            status_note: Some("Calling...".into()),
+            audio_ctrl: Some(ctrl.clone()),
+        });
+        guard.bump();
+    }
+    (wake_ui)();
+
+    info!("Starting outgoing WhatsApp voice call to {peer_name} ({peer_jid})");
+    match client.voip().call(&peer_jid).audio(source, sink).start().await {
+        Ok(call_handle) => {
+            let call_id = call_handle.call_id().to_string();
+            let call_arc = Arc::new(call_handle);
+            *calls.active_handle.lock().await = Some(Arc::clone(&call_arc));
+            {
+                let mut guard = state.lock().unwrap();
+                if let Some(ac) = &mut guard.active_call {
+                    ac.call_id = call_id.clone();
+                    ac.status_note = Some("Ringing...".into());
+                    guard.bump();
+                }
+            }
+            (wake_ui)();
+            spawn_call_watcher(call_arc, call_id, state, calls, wake_ui);
+        }
+        Err(e) => {
+            warn!("Outgoing call failed: {e}");
+            calls.stop_audio();
+            let mut guard = state.lock().unwrap();
+            guard.active_call = None;
+            guard.last_error_banner = Some(format!("Call failed: {e}"));
+            guard.bump();
+            (wake_ui)();
+        }
+    }
+}
+
+async fn accept_incoming_call(
+    client: Arc<Client>,
+    state: SharedState,
+    calls: CallManager,
+    wake_ui: WakeUiFn,
+) {
+    let incoming = calls.pending_incoming.lock().unwrap().take();
+    let Some(incoming) = incoming else {
+        return;
+    };
+
+    let ctrl = CallAudioControl::new();
+    let source = PipeWireAudioSource::spawn(ctrl.clone());
+    let sink = PipeWireAudioSink::spawn(ctrl.clone());
+    *calls.active_audio.lock().unwrap() = Some(ctrl.clone());
+
+    {
+        let mut guard = state.lock().unwrap();
+        if let Some(ac) = &mut guard.active_call {
+            ac.phase = CallUiPhase::Connecting;
+            ac.status_note = Some("Connecting audio...".into());
+            ac.audio_ctrl = Some(ctrl.clone());
+            guard.bump();
+        }
+    }
+    (wake_ui)();
+
+    info!("Accepting incoming WhatsApp call from {}", incoming.from);
+    match client
+        .voip()
+        .accept(&incoming)
+        .audio(source, sink)
+        .start()
+        .await
+    {
+        Ok(call_handle) => {
+            let call_id = call_handle.call_id().to_string();
+            let call_arc = Arc::new(call_handle);
+            *calls.active_handle.lock().await = Some(Arc::clone(&call_arc));
+            {
+                let mut guard = state.lock().unwrap();
+                if let Some(ac) = &mut guard.active_call {
+                    ac.call_id = call_id.clone();
+                    ac.phase = CallUiPhase::InCall;
+                    ac.connected_at = Some(Instant::now());
+                    ac.status_note = Some("Connected".into());
+                    guard.bump();
+                }
+            }
+            (wake_ui)();
+            spawn_call_watcher(call_arc, call_id, state, calls, wake_ui);
+        }
+        Err(e) => {
+            warn!("Accepting call failed: {e}");
+            calls.stop_audio();
+            let mut guard = state.lock().unwrap();
+            guard.active_call = None;
+            guard.last_error_banner = Some(format!("Could not answer call: {e}"));
+            guard.bump();
+            (wake_ui)();
+        }
+    }
+}
+
+async fn decline_incoming_call(
+    client: Arc<Client>,
+    state: SharedState,
+    calls: CallManager,
+    wake_ui: WakeUiFn,
+) {
+    let incoming = calls.pending_incoming.lock().unwrap().take();
+    if let Some(incoming) = incoming {
+        let _ = client.voip().reject(&incoming).await;
+    }
+    calls.stop_audio();
+    {
+        let mut guard = state.lock().unwrap();
+        guard.active_call = None;
+        guard.bump();
+    }
+    (wake_ui)();
+}
+
+async fn hangup_current_call(
+    client: &Arc<Client>,
+    calls: &CallManager,
+    state: &SharedState,
+    wake_ui: &WakeUiFn,
+) {
+    let incoming = calls.pending_incoming.lock().unwrap().take();
+    if let Some(incoming) = incoming {
+        let _ = client.voip().reject(&incoming).await;
+    }
+    let handle = calls.active_handle.lock().await.take();
+    if let Some(h) = handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), h.terminate()).await;
+    }
+    calls.stop_audio();
+    {
+        let mut guard = state.lock().unwrap();
+        if guard.active_call.is_some() {
+            guard.active_call = None;
+            guard.bump();
+        }
+    }
+    (wake_ui)();
+}
+
+async fn toggle_call_mute(state: SharedState, calls: CallManager, wake_ui: WakeUiFn) {
+    let next_muted = {
+        let guard = calls.active_audio.lock().unwrap();
+        if let Some(ctrl) = guard.as_ref() {
+            let next = !ctrl.is_muted();
+            ctrl.set_muted(next);
+            next
+        } else {
+            return;
+        }
+    };
+
+    if let Some(h) = calls.active_handle.lock().await.clone() {
+        let _ = h.set_muted(next_muted).await;
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        if let Some(ac) = &mut guard.active_call {
+            ac.muted = next_muted;
+            guard.bump();
+        }
+    }
+    (wake_ui)();
+}
+
+fn spawn_call_watcher(
+    call: Arc<CallHandle>,
+    call_id: String,
+    state: SharedState,
+    calls: CallManager,
+    wake_ui: WakeUiFn,
+) {
+    // Event stream monitor
+    if let Some(mut events) = call.take_events() {
+        let st = Arc::clone(&state);
+        let wake = Arc::clone(&wake_ui);
+        let cid = call_id.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = events.recv().await {
+                match ev {
+                    CallEvent::RelayAllocated => {
+                        let mut guard = st.lock().unwrap();
+                        if let Some(ac) = &mut guard.active_call {
+                            if ac.call_id == cid && ac.phase == CallUiPhase::OutgoingRinging {
+                                ac.status_note = Some("Ringing...".into());
+                                guard.bump();
+                            }
+                        }
+                        (wake)();
+                    }
+                    CallEvent::MediaConnected => {
+                        info!("VoIP call {cid} media connected!");
+                        let mut guard = st.lock().unwrap();
+                        if let Some(ac) = &mut guard.active_call {
+                            if ac.call_id == cid {
+                                ac.phase = CallUiPhase::InCall;
+                                if ac.connected_at.is_none() {
+                                    ac.connected_at = Some(Instant::now());
+                                }
+                                ac.status_note = Some("Connected".into());
+                                guard.bump();
+                            }
+                        }
+                        (wake)();
+                    }
+                    CallEvent::MediaSetupFailed(reason) => {
+                        warn!("Call {cid} media setup failed: {reason}");
+                        let mut guard = st.lock().unwrap();
+                        guard.last_error_banner = Some(format!("Call audio error: {reason}"));
+                        guard.bump();
+                        (wake)();
+                    }
+                    CallEvent::RelayAllocateFailed(code) => {
+                        warn!("Call {cid} relay allocate failed: {code}");
+                        let mut guard = st.lock().unwrap();
+                        guard.last_error_banner = Some(format!("Call relay failed (code {code})"));
+                        guard.bump();
+                        (wake)();
+                    }
+                    CallEvent::RelayAllocateTimedOut => {
+                        let mut guard = st.lock().unwrap();
+                        guard.last_error_banner = Some("Call connection timed out.".into());
+                        guard.bump();
+                        (wake)();
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    // Call end monitor
+    tokio::spawn(async move {
+        call.wait_ended().await;
+        info!("VoIP call {call_id} ended");
+        {
+            let mut h = calls.active_handle.lock().await;
+            if h.as_ref().map(|c| c.call_id() == call_id).unwrap_or(false) {
+                *h = None;
+            }
+        }
+        calls.stop_audio();
+        {
+            let mut guard = state.lock().unwrap();
+            if guard
+                .active_call
+                .as_ref()
+                .map(|ac| ac.call_id == call_id)
+                .unwrap_or(false)
+            {
+                guard.active_call = None;
+                guard.bump();
+            }
+        }
+        (wake_ui)();
+    });
+}
+
+// ── Background Auto-Sync & Avatars ──────────────────────────────────────────
+
+async fn auto_sync_recent_chats(
+    client: Arc<Client>,
+    state: SharedState,
+    coords: MediaCoordinators,
+    wake_ui: WakeUiFn,
+) {
+    // Wait briefly so initial stream / active chat settle
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    if !client.is_logged_in() {
+        return;
+    }
+
+    let (all_chats, top_chats) = {
+        let guard = state.lock().unwrap();
+        let all = guard.sorted_chat_jids("", ChatFilter::All);
+        let top: Vec<String> = all.iter().take(24).cloned().collect();
+        (all, top)
+    };
+
+    // Fetch missing avatars for all chats in background
+    for jid in all_chats {
+        spawn_fetch_avatar(
+            Arc::clone(&client),
+            Arc::clone(&state),
+            jid,
+            false,
+            false,
+            coords.clone(),
+            Arc::clone(&wake_ui),
+        );
+    }
+
+    if top_chats.is_empty() {
+        return;
+    }
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard.sync_status = Some("Syncing media...".into());
+        guard.bump();
+    }
+    (wake_ui)();
+
+    for jid in top_chats {
+        if !client.is_logged_in() {
+            break;
+        }
+        ensure_chat_media(
+            Arc::clone(&client),
+            Arc::clone(&state),
+            jid,
+            false,
+            15,
+            coords.clone(),
+            Arc::clone(&wake_ui),
+        )
+        .await;
+    }
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard.sync_status = None;
+        guard.bump();
+    }
+    (wake_ui)();
 }
 
 fn spawn_fetch_avatar(
@@ -470,15 +966,14 @@ fn spawn_fetch_avatar(
                 let dst = media_store::avatar_path_for_jid(&canon);
                 if std::fs::write(&dst, &resp.body).is_ok() {
                     let path_str = dst.to_string_lossy().to_string();
-                    let snapshot = {
+                    {
                         let mut guard = state.lock().unwrap();
                         if is_own {
                             guard.own_avatar_path = Some(path_str.clone());
                         }
                         guard.set_avatar(&canon, path_str);
-                        guard.clone()
-                    };
-                    tokio::task::spawn_blocking(move || snapshot.save_cache());
+                    }
+                    coords.request_save();
                     (wake_ui)();
                 }
             }
@@ -523,25 +1018,15 @@ fn spawn_media_download(
                     return;
                 }
                 match client.download(&proto, limits).await {
-                    Ok(bytes) if !bytes.is_empty() => {
-                        if std::fs::write(&dst, &bytes).is_ok() {
-                            let p = dst.to_string_lossy().to_string();
-                            let snapshot = {
-                                let mut guard = state.lock().unwrap();
-                                guard.update_message_media_path(&chat_jid, &msg_id, Some(p));
-                                guard.clone()
-                            };
-                            tokio::task::spawn_blocking(move || snapshot.save_cache());
-                        }
-                    }
-                    Ok(_) => {
+                    Ok(bytes) if !bytes.is_empty() && std::fs::write(&dst, &bytes).is_ok() => {
+                        let p = dst.to_string_lossy().to_string();
                         state
                             .lock()
                             .unwrap()
-                            .update_message_media_path(&chat_jid, &msg_id, None);
+                            .update_message_media_path(&chat_jid, &msg_id, Some(p));
+                        coords.request_save();
                     }
-                    Err(e) => {
-                        debug!("Audio download failed for {msg_id}: {e}");
+                    _ => {
                         state
                             .lock()
                             .unwrap()
@@ -567,26 +1052,16 @@ fn spawn_media_download(
                     return;
                 }
                 match client.download(&proto, limits).await {
-                    Ok(bytes) if !bytes.is_empty() => {
-                        if std::fs::write(&dst, &bytes).is_ok() {
-                            let p = dst.to_string_lossy().to_string();
-                            let snapshot = {
-                                let mut guard = state.lock().unwrap();
-                                guard.update_message_media_path(&chat_jid, &msg_id, Some(p.clone()));
-                                guard.record_recent_sticker(p);
-                                guard.clone()
-                            };
-                            tokio::task::spawn_blocking(move || snapshot.save_cache());
+                    Ok(bytes) if !bytes.is_empty() && std::fs::write(&dst, &bytes).is_ok() => {
+                        let p = dst.to_string_lossy().to_string();
+                        {
+                            let mut guard = state.lock().unwrap();
+                            guard.update_message_media_path(&chat_jid, &msg_id, Some(p.clone()));
+                            guard.record_recent_sticker(p);
                         }
+                        coords.request_save();
                     }
-                    Ok(_) => {
-                        state
-                            .lock()
-                            .unwrap()
-                            .update_message_media_path(&chat_jid, &msg_id, None);
-                    }
-                    Err(e) => {
-                        debug!("Sticker download failed for {msg_id}: {e}");
+                    _ => {
                         state
                             .lock()
                             .unwrap()
@@ -612,25 +1087,15 @@ fn spawn_media_download(
                     return;
                 }
                 match client.download(&proto, limits).await {
-                    Ok(bytes) if !bytes.is_empty() => {
-                        if std::fs::write(&dst, &bytes).is_ok() {
-                            let p = dst.to_string_lossy().to_string();
-                            let snapshot = {
-                                let mut guard = state.lock().unwrap();
-                                guard.update_message_media_path(&chat_jid, &msg_id, Some(p));
-                                guard.clone()
-                            };
-                            tokio::task::spawn_blocking(move || snapshot.save_cache());
-                        }
-                    }
-                    Ok(_) => {
+                    Ok(bytes) if !bytes.is_empty() && std::fs::write(&dst, &bytes).is_ok() => {
+                        let p = dst.to_string_lossy().to_string();
                         state
                             .lock()
                             .unwrap()
-                            .update_message_media_path(&chat_jid, &msg_id, None);
+                            .update_message_media_path(&chat_jid, &msg_id, Some(p));
+                        coords.request_save();
                     }
-                    Err(e) => {
-                        debug!("Image download failed for {msg_id}: {e}");
+                    _ => {
                         state
                             .lock()
                             .unwrap()
@@ -638,6 +1103,49 @@ fn spawn_media_download(
                     }
                 }
                 (wake_ui)();
+            }
+            PendingDownload::PhoneSticker {
+                slug,
+                meta,
+                is_favorite,
+            } => {
+                let dst = media_store::sticker_path_for_msg(&slug);
+                if dst.exists() {
+                    let p = dst.to_string_lossy().to_string();
+                    {
+                        let mut guard = state.lock().unwrap();
+                        guard.record_recent_sticker(p.clone());
+                        if is_favorite {
+                            guard.add_favorite_sticker(p);
+                        }
+                    }
+                    (wake_ui)();
+                    return;
+                }
+                let Ok(params) = DownloadParams::encrypted(
+                    meta.direct_path,
+                    &meta.media_key,
+                    &meta.file_sha256,
+                    &meta.file_enc_sha256,
+                    meta.file_length,
+                    MediaType::Sticker,
+                ) else {
+                    return;
+                };
+                if let Ok(bytes) = client.download(&params, limits).await {
+                    if !bytes.is_empty() && std::fs::write(&dst, &bytes).is_ok() {
+                        let p = dst.to_string_lossy().to_string();
+                        {
+                            let mut guard = state.lock().unwrap();
+                            guard.record_recent_sticker(p.clone());
+                            if is_favorite {
+                                guard.add_favorite_sticker(p);
+                            }
+                        }
+                        coords.request_save();
+                        (wake_ui)();
+                    }
+                }
             }
         }
     });
@@ -720,11 +1228,14 @@ async fn request_pair_code(
     (wake_ui)();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_text_message(
     client: Arc<Client>,
     state: SharedState,
+    coords: MediaCoordinators,
     chat_jid_str: String,
     text: String,
+    mentions: Vec<(String, String)>,
     wake_ui: WakeUiFn,
     update_tray: UpdateTrayFn,
 ) {
@@ -740,6 +1251,20 @@ async fn send_text_message(
         (wake_ui)();
         return;
     };
+
+    // Convert any `@DisplayName` mentions into WhatsApp wire `@<user_digits>` + ContextInfo.mentioned_jid
+    let mut wire_text = trimmed.to_string();
+    let mut mentioned_jids: Vec<String> = Vec::new();
+    for (display_name, target_jid) in &mentions {
+        let needle = format!("@{display_name}");
+        if wire_text.contains(&needle) {
+            let user_part = target_jid.split('@').next().unwrap_or(target_jid);
+            wire_text = wire_text.replace(&needle, &format!("@{user_part}"));
+            if !mentioned_jids.contains(target_jid) {
+                mentioned_jids.push(target_jid.clone());
+            }
+        }
+    }
 
     let canon = AppState::canonical_jid(&jid.to_string());
     let now_ts = chrono::Utc::now().timestamp();
@@ -758,7 +1283,7 @@ async fn send_text_message(
                 sender_jid: "me".into(),
                 sender_name: "You".into(),
                 from_me: true,
-                text: trimmed.to_string(),
+                text: wire_text.clone(),
                 timestamp: now_ts,
                 status: MessageStatus::Sending,
                 media: MessageMedia::None,
@@ -768,20 +1293,25 @@ async fn send_text_message(
     }
     (wake_ui)();
 
-    match client.send_text(jid, trimmed.to_string()).await {
+    let send_res = if mentioned_jids.is_empty() {
+        client.send_text(jid, wire_text).await
+    } else {
+        let mut ctx_info = wa::ContextInfo::default();
+        ctx_info.mentioned_jid = mentioned_jids;
+        let wa_msg = wa::Message::text_with_context(wire_text, ctx_info);
+        client.send_message(jid, wa_msg).await
+    };
+
+    match send_res {
         Ok(res) => {
             let real_id = res.message_id.as_str().to_string();
-            let snapshot = {
-                let mut guard = state.lock().unwrap();
-                guard.replace_optimistic_message(
-                    &canon,
-                    &temp_id,
-                    Some(real_id),
-                    MessageStatus::Sent,
-                );
-                guard.clone()
-            };
-            tokio::task::spawn_blocking(move || snapshot.save_cache());
+            state.lock().unwrap().replace_optimistic_message(
+                &canon,
+                &temp_id,
+                Some(real_id),
+                MessageStatus::Sent,
+            );
+            coords.request_save();
         }
         Err(e) => {
             error!("Failed to send message to {canon}: {e}");
@@ -799,6 +1329,7 @@ async fn send_text_message(
 async fn send_voice_note(
     client: Arc<Client>,
     state: SharedState,
+    coords: MediaCoordinators,
     chat_jid_str: String,
     ogg_path: String,
     ogg_bytes: Vec<u8>,
@@ -879,17 +1410,13 @@ async fn send_voice_note(
     match client.send_message(jid, wa_msg).await {
         Ok(res) => {
             let real_id = res.message_id.as_str().to_string();
-            let snapshot = {
-                let mut guard = state.lock().unwrap();
-                guard.replace_optimistic_message(
-                    &canon,
-                    &temp_id,
-                    Some(real_id),
-                    MessageStatus::Sent,
-                );
-                guard.clone()
-            };
-            tokio::task::spawn_blocking(move || snapshot.save_cache());
+            state.lock().unwrap().replace_optimistic_message(
+                &canon,
+                &temp_id,
+                Some(real_id),
+                MessageStatus::Sent,
+            );
+            coords.request_save();
         }
         Err(e) => {
             error!("Failed to send audio message: {e}");
@@ -906,6 +1433,7 @@ async fn send_voice_note(
 async fn send_audio_file(
     client: Arc<Client>,
     state: SharedState,
+    coords: MediaCoordinators,
     chat_jid: String,
     file_path: String,
     wake_ui: WakeUiFn,
@@ -934,6 +1462,7 @@ async fn send_audio_file(
     send_voice_note(
         client,
         state,
+        coords,
         chat_jid,
         note.ogg_path.to_string_lossy().to_string(),
         note.ogg_bytes,
@@ -949,6 +1478,7 @@ async fn send_audio_file(
 async fn send_sticker(
     client: Arc<Client>,
     state: SharedState,
+    coords: MediaCoordinators,
     chat_jid_str: String,
     file_path: String,
     wake_ui: WakeUiFn,
@@ -1047,17 +1577,13 @@ async fn send_sticker(
     match client.send_message(jid, wa_msg).await {
         Ok(res) => {
             let real_id = res.message_id.as_str().to_string();
-            let snapshot = {
-                let mut guard = state.lock().unwrap();
-                guard.replace_optimistic_message(
-                    &canon,
-                    &temp_id,
-                    Some(real_id),
-                    MessageStatus::Sent,
-                );
-                guard.clone()
-            };
-            tokio::task::spawn_blocking(move || snapshot.save_cache());
+            state.lock().unwrap().replace_optimistic_message(
+                &canon,
+                &temp_id,
+                Some(real_id),
+                MessageStatus::Sent,
+            );
+            coords.request_save();
         }
         Err(e) => {
             error!("Failed to send sticker: {e}");
@@ -1074,6 +1600,7 @@ async fn send_sticker(
 async fn send_image_file(
     client: Arc<Client>,
     state: SharedState,
+    coords: MediaCoordinators,
     chat_jid_str: String,
     file_path: String,
     wake_ui: WakeUiFn,
@@ -1162,17 +1689,13 @@ async fn send_image_file(
     match client.send_message(jid, wa_msg).await {
         Ok(res) => {
             let real_id = res.message_id.as_str().to_string();
-            let snapshot = {
-                let mut guard = state.lock().unwrap();
-                guard.replace_optimistic_message(
-                    &canon,
-                    &temp_id,
-                    Some(real_id),
-                    MessageStatus::Sent,
-                );
-                guard.clone()
-            };
-            tokio::task::spawn_blocking(move || snapshot.save_cache());
+            state.lock().unwrap().replace_optimistic_message(
+                &canon,
+                &temp_id,
+                Some(real_id),
+                MessageStatus::Sent,
+            );
+            coords.request_save();
         }
         Err(e) => {
             error!("Failed to send photo: {e}");
@@ -1238,6 +1761,7 @@ async fn handle_event(
     wake_ui: WakeUiFn,
     update_tray: UpdateTrayFn,
     coords: MediaCoordinators,
+    calls: CallManager,
 ) {
     match &*event {
         Event::PairingQrCode(qr) => {
@@ -1327,34 +1851,22 @@ async fn handle_event(
         Event::Connected(_) => {
             let push_name = client.push_name();
             let own_pn = client.pn();
+            let own_lid = client.lid();
             let phone = own_pn.as_ref().map(|j| j.user.to_string());
+            let lid_user = own_lid.as_ref().map(|j| j.user.to_string());
             info!("Connected to WhatsApp as '{push_name}'");
-            let (top_chats, active_chat): (Vec<String>, Option<String>) = {
+            let active_chat = {
                 let mut guard = state.lock().unwrap();
+                guard.own_phone = phone.clone();
+                guard.own_lid = lid_user;
                 guard.connection = ConnectionState::Connected { push_name, phone };
                 guard.last_error_banner = None;
                 guard.bump();
-                let top = guard
-                    .sorted_chat_jids("", crate::model::ChatFilter::All)
-                    .into_iter()
-                    .take(25)
-                    .collect();
-                (top, guard.active_chat.clone())
+                guard.active_chat.clone()
             };
             (wake_ui)();
             (update_tray)();
 
-            if let Some(chat_jid) = active_chat {
-                let c = Arc::clone(&client);
-                let st = Arc::clone(&state);
-                let co = coords.clone();
-                let wake = Arc::clone(&wake_ui);
-                tokio::spawn(async move {
-                    ensure_chat_media(c, st, chat_jid, false, co, wake).await;
-                });
-            }
-
-            // Fetch own profile picture + top chats' profile pictures
             if let Some(pn_jid) = own_pn {
                 spawn_fetch_avatar(
                     Arc::clone(&client),
@@ -1366,16 +1878,26 @@ async fn handle_event(
                     Arc::clone(&wake_ui),
                 );
             }
-            for jid in top_chats {
-                spawn_fetch_avatar(
-                    Arc::clone(&client),
-                    Arc::clone(&state),
-                    jid,
-                    false,
-                    false,
-                    coords.clone(),
-                    Arc::clone(&wake_ui),
-                );
+
+            if let Some(chat_jid) = active_chat {
+                let c = Arc::clone(&client);
+                let st = Arc::clone(&state);
+                let co = coords.clone();
+                let wake = Arc::clone(&wake_ui);
+                tokio::spawn(async move {
+                    ensure_chat_media(c, st, chat_jid, false, 30, co, wake).await;
+                });
+            }
+
+            // Automatically sync avatars, stickers, photos & voice notes across recent chats
+            {
+                let c = Arc::clone(&client);
+                let st = Arc::clone(&state);
+                let co = coords.clone();
+                let wake = Arc::clone(&wake_ui);
+                tokio::spawn(async move {
+                    auto_sync_recent_chats(c, st, co, wake).await;
+                });
             }
         }
         Event::Disconnected(_) => {
@@ -1394,15 +1916,106 @@ async fn handle_event(
         }
         Event::LoggedOut(info_ev) => {
             warn!("Logged out from WhatsApp: {:?}", info_ev.reason);
+            calls.stop_audio();
             {
                 let mut guard = state.lock().unwrap();
                 guard.connection = ConnectionState::LoggedOut {
                     reason: format!("{:?}", info_ev.reason),
                 };
+                guard.active_call = None;
                 guard.bump();
             }
             (wake_ui)();
             (update_tray)();
+        }
+        Event::IncomingCall(inc) => {
+            if inc.call_ended || inc.offline {
+                return;
+            }
+            match &inc.action {
+                CallAction::Offer {
+                    call_id,
+                    is_video,
+                    call_creator,
+                    ..
+                } => {
+                    let caller_jid = AppState::canonical_jid(&call_creator.to_string());
+                    let caller_name = {
+                        let guard = state.lock().unwrap();
+                        guard
+                            .chats
+                            .get(&caller_jid)
+                            .map(|c| c.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .or_else(|| inc.notify.clone().filter(|s| !s.is_empty()))
+                            .unwrap_or_else(|| guard.resolve_name(&caller_jid))
+                    };
+                    info!("Incoming WhatsApp call {call_id} from {caller_name}");
+                    *calls.pending_incoming.lock().unwrap() = Some((**inc).clone());
+                    {
+                        let mut guard = state.lock().unwrap();
+                        guard.active_call = Some(ActiveCallInfo {
+                            call_id: call_id.clone(),
+                            peer_jid: caller_jid,
+                            peer_name: caller_name.clone(),
+                            phase: CallUiPhase::IncomingRinging,
+                            started_at: Instant::now(),
+                            connected_at: None,
+                            muted: false,
+                            status_note: Some(if *is_video {
+                                "Incoming video call (audio answer)".into()
+                            } else {
+                                "Incoming WhatsApp voice call".into()
+                            }),
+                            audio_ctrl: None,
+                        });
+                        guard.bump();
+                    }
+                    (wake_ui)();
+                    spawn_desktop_notification(
+                        format!("Incoming call: {caller_name}"),
+                        "Open WhatsApp to answer or decline.".into(),
+                    );
+                }
+                CallAction::Terminate { call_id, .. } => {
+                    let matches_pending = calls
+                        .pending_incoming
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|p| matches!(&p.action, CallAction::Offer { call_id: id, .. } if id == call_id))
+                        .unwrap_or(false);
+                    if matches_pending {
+                        *calls.pending_incoming.lock().unwrap() = None;
+                        let mut guard = state.lock().unwrap();
+                        if guard
+                            .active_call
+                            .as_ref()
+                            .map(|ac| &ac.call_id == call_id)
+                            .unwrap_or(false)
+                        {
+                            guard.active_call = None;
+                            guard.bump();
+                        }
+                        (wake_ui)();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Event::MissedCall(_) | Event::CallEndedElsewhere(_) => {
+            *calls.pending_incoming.lock().unwrap() = None;
+            let mut guard = state.lock().unwrap();
+            if guard
+                .active_call
+                .as_ref()
+                .map(|ac| ac.phase == CallUiPhase::IncomingRinging)
+                .unwrap_or(false)
+            {
+                guard.active_call = None;
+                guard.bump();
+                (wake_ui)();
+            }
         }
         Event::PictureUpdate(pu) => {
             spawn_fetch_avatar(
@@ -1523,8 +2136,7 @@ async fn handle_event(
             }
 
             if any_added {
-                let snapshot = state.lock().unwrap().clone();
-                tokio::task::spawn_blocking(move || snapshot.save_cache());
+                coords.request_save();
                 (wake_ui)();
                 (update_tray)();
             }
@@ -1546,15 +2158,47 @@ async fn handle_event(
                     return (Vec::new(), Vec::new());
                 };
                 info!(
-                    "Processing HistorySync: {} conversations, {} pushnames",
+                    "Processing HistorySync: {} conversations, {} pushnames, {} recent + {} fav stickers",
                     sync.conversations.len(),
-                    sync.pushnames.len()
+                    sync.pushnames.len(),
+                    sync.recent_stickers.len(),
+                    sync.favorite_stickers.len()
                 );
 
                 let mut downloads: Vec<PendingDownload> = Vec::new();
                 let mut chat_jids: Vec<String> = Vec::new();
 
-                let snapshot = {
+                // Harvest phone's Favorite & Recent stickers!
+                for (i, (is_fav, stk)) in sync
+                    .favorite_stickers
+                    .iter()
+                    .map(|s| (true, s))
+                    .chain(sync.recent_stickers.iter().map(|s| (false, s)))
+                    .take(60)
+                    .enumerate()
+                {
+                    if let Some(meta) = extract_download_meta(
+                        stk.direct_path.as_deref(),
+                        stk.media_key.as_deref(),
+                        stk.file_sha256.as_deref(),
+                        stk.file_enc_sha256.as_deref(),
+                        stk.file_length,
+                    ) {
+                        let slug = stk
+                            .image_hash
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|h| format!("phone_{h}"))
+                            .unwrap_or_else(|| format!("phone_stk_{i}"));
+                        downloads.push(PendingDownload::PhoneSticker {
+                            slug,
+                            meta,
+                            is_favorite: is_fav,
+                        });
+                    }
+                }
+
+                {
                     let mut guard = st.lock().unwrap();
 
                     for mapping in &sync.phone_number_to_lid_mappings {
@@ -1580,9 +2224,7 @@ async fn handle_event(
                         if AppState::is_ignored_chat(&canon) {
                             continue;
                         }
-                        if chat_jids.len() < 30 {
-                            chat_jids.push(canon.clone());
-                        }
+                        chat_jids.push(canon.clone());
                         let conv_name = conv.name.as_deref();
                         let chat = guard.ensure_chat(&canon, conv_name);
                         if let Some(archived) = conv.archived {
@@ -1604,7 +2246,6 @@ async fn handle_event(
                             chat.last_timestamp = conv_ts;
                         }
 
-                        // Grab most recent messages in each conversation
                         let total_msgs = conv.messages.len();
                         for (idx, hmsg) in conv.messages.iter().enumerate() {
                             let Some(wmi) = hmsg.message.as_option() else {
@@ -1623,9 +2264,8 @@ async fn handle_event(
                                 continue;
                             };
 
-                            // Auto-download recent stickers & audio (capped at 40 per sync chunk)
-                            let is_recent_msg = total_msgs.saturating_sub(idx) <= 8;
-                            if is_recent_msg && downloads.len() < 40 {
+                            let is_recent_msg = total_msgs.saturating_sub(idx) <= 12;
+                            if is_recent_msg && downloads.len() < 120 {
                                 if let Some(d) = dl {
                                     downloads.push(d);
                                 }
@@ -1673,10 +2313,9 @@ async fn handle_event(
                     }
 
                     guard.bump();
-                    guard.clone()
-                };
+                }
 
-                snapshot.save_cache();
+                co.request_save();
                 (wake)();
                 (tray)();
                 (chat_jids, downloads)
@@ -1691,7 +2330,7 @@ async fn handle_event(
                         jid,
                         false,
                         false,
-                        co.clone(),
+                        coords.clone(),
                         Arc::clone(&wake_ui),
                     );
                 }
@@ -1700,7 +2339,7 @@ async fn handle_event(
                         Arc::clone(&cl),
                         Arc::clone(&state),
                         dl,
-                        co.clone(),
+                        coords.clone(),
                         Arc::clone(&wake_ui),
                     );
                 }
@@ -1727,6 +2366,7 @@ async fn handle_event(
                 if let Some(pn) = &cu.action.pn_jid {
                     guard.set_contact_name(pn, name);
                 }
+                coords.request_save();
             }
             (wake_ui)();
         }
@@ -2019,6 +2659,7 @@ async fn ensure_chat_media(
     state: SharedState,
     chat_jid_str: String,
     force_retry: bool,
+    max_pdo: usize,
     coords: MediaCoordinators,
     wake_ui: WakeUiFn,
 ) {
@@ -2052,7 +2693,6 @@ async fn ensure_chat_media(
     {
         let mut guard = state.lock().unwrap();
         if let Some(chat) = guard.chats.get_mut(&canon) {
-            // Grab newest anchor for optional on-demand history fetch
             if let Some(newest) = chat.messages.last() {
                 if !newest.id.starts_with("local-") && newest.timestamp > 0 {
                     oldest_anchor = Some((
@@ -2139,7 +2779,7 @@ async fn ensure_chat_media(
                         }
                     }
                     MessageMedia::None => {
-                        if pdo_count < 25 && looks_like_legacy_media_placeholder(&msg.text) {
+                        if pdo_count < max_pdo && looks_like_legacy_media_placeholder(&msg.text) {
                             let key = format!("{canon}:{}", msg.id);
                             let should_ask = {
                                 let mut attempted = coords.pdo_attempted.lock().unwrap();
@@ -2168,7 +2808,6 @@ async fn ensure_chat_media(
     }
 
     let own_jid = client.pn().or_else(|| client.lid());
-    let mut sent_pdo = 0usize;
 
     for task in tasks {
         match task {
@@ -2208,7 +2847,9 @@ async fn ensure_chat_media(
                         meta.file_length,
                         media_type,
                     ) else {
-                        st.lock().unwrap().update_message_media_path(&cj, &msg_id, None);
+                        st.lock()
+                            .unwrap()
+                            .update_message_media_path(&cj, &msg_id, None);
                         (wake)();
                         return;
                     };
@@ -2217,18 +2858,19 @@ async fn ensure_chat_media(
                     match c.download(&params, limits).await {
                         Ok(bytes) if !bytes.is_empty() && std::fs::write(&dst, &bytes).is_ok() => {
                             let p = dst.to_string_lossy().to_string();
-                            let snapshot = {
+                            {
                                 let mut guard = st.lock().unwrap();
                                 guard.update_message_media_path(&cj, &msg_id, Some(p.clone()));
                                 if is_sticker {
                                     guard.record_recent_sticker(p);
                                 }
-                                guard.clone()
-                            };
-                            tokio::task::spawn_blocking(move || snapshot.save_cache());
+                            }
+                            co.request_save();
                         }
                         _ => {
-                            st.lock().unwrap().update_message_media_path(&cj, &msg_id, None);
+                            st.lock()
+                                .unwrap()
+                                .update_message_media_path(&cj, &msg_id, None);
                         }
                     }
                     (wake)();
@@ -2254,7 +2896,7 @@ async fn ensure_chat_media(
                     ..Default::default()
                 };
                 let info_arc = Arc::new(info);
-                let res = if force_retry {
+                let _ = if force_retry {
                     client
                         .retry_pdo_placeholder_resend_request(&info_arc)
                         .await
@@ -2262,22 +2904,9 @@ async fn ensure_chat_media(
                 } else {
                     client.send_pdo_placeholder_resend_request(&info_arc).await
                 };
-                match res {
-                    Ok(()) => {
-                        sent_pdo += 1;
-                    }
-                    Err(e) => {
-                        debug!("PDO resend failed for {msg_id}: {e}");
-                    }
-                }
-                // Pace PDO requests gently so we never flood the phone
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(55)).await;
             }
         }
-    }
-
-    if sent_pdo > 0 {
-        info!("Requested {sent_pdo} legacy media message(s) from phone for {canon}");
     }
 
     if force_retry {

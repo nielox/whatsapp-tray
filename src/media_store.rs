@@ -1,11 +1,186 @@
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use eframe::egui::{Color32, ColorImage};
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 
 use crate::model::data_dir;
+
+#[derive(Debug, Clone, Copy)]
+pub enum ImageDecodeKind {
+    CircularAvatar(u32),
+    Media(u32),
+}
+
+struct DecodeJob {
+    key: String,
+    path: PathBuf,
+    kind: ImageDecodeKind,
+}
+
+pub struct DecodedImageResult {
+    pub key: String,
+    pub image: Option<ColorImage>,
+}
+
+/// Non-blocking background image decoder pool so the GUI thread stays at silky 60fps
+/// and never blocks on disk I/O or JPEG/WebP decoding.
+pub struct AsyncImageLoader {
+    job_tx: Sender<DecodeJob>,
+    res_rx: Receiver<DecodedImageResult>,
+    in_flight: HashSet<String>,
+}
+
+impl AsyncImageLoader {
+    pub fn new(wake_ui: Arc<dyn Fn() + Send + Sync + 'static>) -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<DecodeJob>();
+        let (res_tx, res_rx) = mpsc::channel::<DecodedImageResult>();
+        let shared_rx = Arc::new(Mutex::new(job_rx));
+
+        for idx in 0..2 {
+            let rx = Arc::clone(&shared_rx);
+            let tx = res_tx.clone();
+            let wake = Arc::clone(&wake_ui);
+            let _ = thread::Builder::new()
+                .name(format!("wa-img-decode-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok(job) = job else { break };
+                    let image = match job.kind {
+                        ImageDecodeKind::CircularAvatar(sz) => {
+                            load_circular_avatar_image(&job.path, sz)
+                        }
+                        ImageDecodeKind::Media(max_dim) => {
+                            load_media_color_image(&job.path, max_dim)
+                        }
+                    };
+                    let _ = tx.send(DecodedImageResult {
+                        key: job.key,
+                        image,
+                    });
+                    (wake)();
+                });
+        }
+
+        Self {
+            job_tx,
+            res_rx,
+            in_flight: HashSet::new(),
+        }
+    }
+
+    pub fn request(&mut self, key: String, path: PathBuf, kind: ImageDecodeKind) {
+        if self.in_flight.insert(key.clone()) {
+            let _ = self.job_tx.send(DecodeJob { key, path, kind });
+        }
+    }
+
+    pub fn drain_ready(&mut self) -> Vec<DecodedImageResult> {
+        let mut out = Vec::new();
+        while let Ok(res) = self.res_rx.try_recv() {
+            self.in_flight.remove(&res.key);
+            out.push(res);
+        }
+        out
+    }
+}
+
+/// Scans cached sticker files on disk sorted by newest modified time first.
+pub fn scan_cached_stickers(limit: usize) -> Vec<String> {
+    let dir = stickers_dir();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(std::time::SystemTime, String)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("webp") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, path.to_string_lossy().to_string()))
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().take(limit).map(|(_, p)| p).collect()
+}
+
+/// Pre-bakes a subtle 160x160 WhatsApp dark chat wallpaper tile into a single GPU texture
+/// so the chat background draws in 1 quad instead of hundreds of vector primitives.
+pub fn build_wallpaper_tile() -> ColorImage {
+    const N: usize = 160;
+    let base = Color32::from_rgb(11, 20, 26);
+    let accent = Color32::from_rgb(18, 30, 38);
+    let accent2 = Color32::from_rgb(15, 26, 33);
+    let mut pixels = vec![base; N * N];
+
+    let set_px = |pxs: &mut [Color32], x: isize, y: isize, col: Color32| {
+        let wx = x.rem_euclid(N as isize) as usize;
+        let wy = y.rem_euclid(N as isize) as usize;
+        pxs[wy * N + wx] = col;
+    };
+
+    // Subtle geometric lattice: tiny diamonds, soft rings & mini chat-bubble motifs
+    let centers: &[(isize, isize, u8)] = &[
+        (24, 24, 0),
+        (104, 24, 1),
+        (64, 64, 2),
+        (144, 64, 0),
+        (24, 104, 1),
+        (104, 104, 2),
+        (64, 144, 0),
+        (144, 144, 1),
+    ];
+
+    for &(cx, cy, kind) in centers {
+        match kind {
+            0 => {
+                // Soft hollow ring
+                for dy in -7isize..=7 {
+                    for dx in -7isize..=7 {
+                        let d2 = dx * dx + dy * dy;
+                        if (28..=46).contains(&d2) {
+                            set_px(&mut pixels, cx + dx, cy + dy, accent);
+                        }
+                    }
+                }
+            }
+            1 => {
+                // Tiny diamond outline
+                for dy in -6isize..=6 {
+                    for dx in -6isize..=6 {
+                        let m = dx.abs() + dy.abs();
+                        if m == 5 || m == 6 {
+                            set_px(&mut pixels, cx + dx, cy + dy, accent);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Soft plus / sparkle motif
+                for d in -4isize..=4 {
+                    set_px(&mut pixels, cx + d, cy, accent2);
+                    set_px(&mut pixels, cx, cy + d, accent2);
+                }
+            }
+        }
+    }
+
+    ColorImage::new([N, N], pixels)
+}
 
 pub fn media_root() -> PathBuf {
     let dir = data_dir().join("media");
